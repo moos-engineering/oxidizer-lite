@@ -4,7 +4,7 @@
 
 A **formula** is a workflow definition: layers, nodes, input methods, output methods, dependencies, and connection references. A **connection** is a globally named backend configuration loaded when a formula is invoked. Formula nodes refer to connections by name; credentials belong in the connection configuration or runtime credential provider, not inline in a workflow.
 
-Topology provides Formula/run inspection and a generic config-upload endpoint/tool for version 1 workflow, connection, and schema documents. Formula's `create_formula_config()`, `create_formula_connection()`, and `create_formula_schema()` methods persist each config class using the selected backend.
+Topology provides Formula/run inspection and a generic config-upload endpoint/tool for version 1 workflow, connection, schema, and report documents. Formula's `create_formula_config()`, `create_formula_connection()`, `create_formula_schema()`, and `create_formula_report()` methods persist each config class using the selected backend. See [Reports](reports.md) for report output and retrieval.
 
 ### Stream Payloads
 

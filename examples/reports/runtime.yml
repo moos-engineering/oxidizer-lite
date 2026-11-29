@@ -1,0 +1,24 @@
+formula:
+  provider: s3
+  bucket: reports-config
+  prefix: reports-example
+  endpoint_url: http://rustfs:9000
+  access_key_id: rustfsadmin
+  secret_access_key: rustfsadmin
+  region_name: us-east-1
+  addressing_style: path
+
+catalyst:
+  provider: redis
+  url: redis://redis:6379/0
+
+topology:
+  reports: 
+    connections:
+      - reports_bucket
+
+controller:
+  log_level: info
+
+worker:
+  log_level: info

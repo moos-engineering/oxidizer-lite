@@ -1,0 +1,51 @@
+templateVersion: 1
+name: observation_summary
+type: report
+report:
+  title: Observation summary
+  description: Count and total amount for the generated observations.
+  data:
+    - name: report_observations
+    - name: region_targets
+  layout:
+    rows:
+      - name: totals
+        widgets:
+          - name: observation_count
+            type: metric
+            title: Observations
+            span: 4
+            sql: SELECT COUNT(*) AS count FROM report_observations
+            fields:
+              value: count
+            format:
+              style: integer
+          - name: total_amount
+            type: metric
+            title: Total amount
+            span: 4
+            sql: SELECT SUM(amount) AS total FROM report_observations
+            fields:
+              value: total
+          - name: target_amount
+            type: metric
+            title: Total target
+            span: 4
+            sql: SELECT SUM(target) AS total FROM region_targets
+            fields:
+              value: total
+      - name: breakdown
+        widgets:
+          - name: amount_by_region
+            type: bar
+            title: Amount by region
+            span: 12
+            sql: |
+              SELECT o.region, SUM(o.amount) AS total, MAX(t.target) AS target
+              FROM report_observations o
+              JOIN region_targets t ON o.region = t.region
+              GROUP BY o.region
+              ORDER BY o.region
+            fields:
+              x: region
+              y: total

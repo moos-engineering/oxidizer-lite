@@ -1,0 +1,14 @@
+templateVersion: 1
+name: report_observations
+type: schema
+schema:
+  version: 1
+  columns:
+    - {name: id, type: int64, nullable: false}
+    - {name: region, type: string, nullable: false}
+    - {name: amount, type: double, nullable: false}
+  keys: [id]
+  write:
+    operation: upsert
+    update:
+      mode: insert_only

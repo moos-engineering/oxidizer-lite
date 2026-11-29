@@ -155,6 +155,29 @@ class Oxidizer:
                     schema_documents[schema_name] = schema_document
                 method["schema_document"] = schema_documents[schema_name]
 
+    def __resolve_output_reports(self, formula_dag):
+        """Pin report templates to the run before dispatching its tasks."""
+        from oxidizer.utils.quench import Quench
+
+        templates = {}
+        for node in formula_dag.get("nodes", {}).values():
+            outputs = node.get("outputs", {})
+            methods = outputs.get("methods", []) if isinstance(outputs, dict) else outputs
+            for method in methods or []:
+                if not isinstance(method, dict) or str(method.get("method", method.get("type", ""))).lower() != "report":
+                    continue
+                name = method.get("template")
+                if not isinstance(name, str) or not name:
+                    raise ValueError("Report output requires a named template")
+                if not isinstance(method.get("connection"), str) or not method["connection"]:
+                    raise ValueError("Report output requires a named connection")
+                if name not in templates:
+                    template = self.formula.load_formula_report(name)
+                    if not isinstance(template, dict) or template.get("name") != name:
+                        raise ValueError(f"Report template not found or name mismatch: {name}")
+                    templates[name] = Quench.validate_template(template)
+                method["template_document"] = templates[name]
+
     def __resolve_input_sql(self, formula_dag):
         """Pin named SQL queries to the run's input methods."""
         queries = {}
@@ -224,6 +247,7 @@ class Oxidizer:
         formula_connections = self.__load_formula_connections(connection_names)
         formula_dag = self.formula.dag(formula_id, workflow_config)
         self.__resolve_output_schemas(formula_dag)
+        self.__resolve_output_reports(formula_dag)
         self.__resolve_input_sql(formula_dag)
         initial_state = {
             "status": "created",

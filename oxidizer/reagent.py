@@ -18,6 +18,7 @@ from oxidizer.core.residue import Residue
 from oxidizer.utils.anvil import Anvil
 from oxidizer.utils.crucible import Crucible
 from oxidizer.utils.phase import InputFetchResult, ReagentUpdateMessage, ReagentUpdateType, TaskMessage
+from oxidizer.utils.quench import Quench
 
 
 _WORKER_MEMORY_PATHS = (
@@ -526,6 +527,12 @@ class DataHandler:
         details = self._normalize_method_config(method)
         context = context or {}
         method_type = str(details.get("method", details.get("type", ""))).lower()
+
+        if method_type == "report":
+            template = details.get("template_document")
+            if not isinstance(template, Mapping) or template.get("name") != details.get("template"):
+                raise ValueError("Resolved report template missing or mismatched")
+            return Quench(connection, self.residue).generate(template, data)
 
         if method_type in ("stream", "redis", "kafka"):
             catalyst = self._catalyst(connection)

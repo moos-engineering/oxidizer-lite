@@ -1,0 +1,13 @@
+templateVersion: 1
+name: reports_bucket
+type: connection
+connection:
+  type: s3
+  provider: rustfs
+  bucket: reports-output
+  prefix: rendered
+  endpoint_url: http://rustfs:9000
+  access_key_id: rustfsadmin
+  secret_access_key: rustfsadmin
+  region_name: us-east-1
+  addressing_style: path
