@@ -3,16 +3,18 @@
 This example uses Redis for workflow messages and RustFS for Formula
 configuration, Iceberg tables, and rendered reports.
 
-The workflow has three nodes:
+The workflow has four nodes:
 
 1. `generate_observations` writes three records to an Iceberg table.
 2. `generate_targets` writes two regional targets to another table.
-3. `render_report` reads both tables with SQL and produces a report.
+3. `generate_ohlcv` writes three sample OHLCV records to a third table.
+4. `render_report` reads all three tables with SQL and produces a report.
 
 [custom.py](custom.py) contains the Reagent handler router. Reagent supplies
 input batches by alias: `render_report` maps `data["observations"]` to the
 template dataset `report_observations` and `data["targets"]` to
-`region_targets`. Its report instance is the run ID.
+`region_targets`, and `data["ohlcv"]` to `price_history`. Its report instance
+is the run ID.
 
 ## Setup
 
@@ -40,12 +42,13 @@ The seed service uploads these YAML documents through Formula:
 - [local-reports.yml](connections/local-reports.yml)
 - [observations.yml](schemas/observations.yml)
 - [targets.yml](schemas/targets.yml)
+- [ohlcv.yml](schemas/ohlcv.yml)
 - [observation-summary.yml](reports/observation-summary.yml)
 
 Run your existing Reagent worker with `reports_router` as its handler, on the
 Compose network or with endpoints adjusted for your environment. The Compose
 stack does not start a worker: the bundled Docker `app.worker` passes only
-the first input to custom routers, whereas this example requires both aliases.
+the first input to custom routers, whereas this example requires all three aliases.
 
 Once the worker and API are ready, invoke the workflow:
 
@@ -78,11 +81,18 @@ occurs in multiple configured connections, add `?connection=<name>` when
 retrieving it.
 
 The report should show **3** observations, a total amount of **60**, a total
-target of **60**, and an amount of **30** in each region. The bar query also
-returns the East and West targets, **25** and **35**. Reports are stored under
+target of **60**, and an amount of **30** in each region. It includes examples
+of `metric`, `bar`, `line`, `table`, `pie`, `donut`, `scatter`, `combo`, and
+`candlestick` widgets. The metrics include example Apple SF Symbols icon names;
+clients decide how to display them. The combo compares the regional amounts with the East and West
+targets, **25** and **35**. A stacked bar combo splits each region's amount
+between observations below 20 and those at least 20: East has **10 + 20** and
+West has **0 + 30**. The OHLCV combo displays sample prices as candlesticks and
+volume bars on a secondary axis; its values are illustrative, not market data.
+Clients must support a widget type to display it. Reports are stored under
 `rendered/observation-summary/` in `reports-output`.
 
-Both tables use insert-only upserts, so rerunning does not duplicate records;
+All three tables use insert-only upserts, so rerunning does not duplicate records;
 each run creates a new report. Each input fits in one SQL batch in this
 example. Larger inputs are processed in batches rather than accumulated into
 one report.

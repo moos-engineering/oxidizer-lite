@@ -1,0 +1,17 @@
+templateVersion: 1
+name: report_ohlcv
+type: schema
+schema:
+  version: 1
+  columns:
+    - {name: day, type: date, nullable: false}
+    - {name: open, type: double, nullable: false}
+    - {name: high, type: double, nullable: false}
+    - {name: low, type: double, nullable: false}
+    - {name: close, type: double, nullable: false}
+    - {name: volume, type: int64, nullable: false}
+  keys: [day]
+  write:
+    operation: upsert
+    update:
+      mode: insert_only

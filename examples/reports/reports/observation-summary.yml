@@ -3,10 +3,11 @@ name: observation_summary
 type: report
 report:
   title: Observation summary
-  description: Count and total amount for the generated observations.
+  description: Observation, target, and sample OHLCV data displayed with report widgets.
   data:
     - name: report_observations
     - name: region_targets
+    - name: price_history
   layout:
     rows:
       - name: totals
@@ -14,6 +15,7 @@ report:
           - name: observation_count
             type: metric
             title: Observations
+            icon: number
             span: 4
             sql: SELECT COUNT(*) AS count FROM report_observations
             fields:
@@ -23,6 +25,7 @@ report:
           - name: total_amount
             type: metric
             title: Total amount
+            icon: sum
             span: 4
             sql: SELECT SUM(amount) AS total FROM report_observations
             fields:
@@ -30,6 +33,7 @@ report:
           - name: target_amount
             type: metric
             title: Total target
+            icon: target
             span: 4
             sql: SELECT SUM(target) AS total FROM region_targets
             fields:
@@ -39,7 +43,7 @@ report:
           - name: amount_by_region
             type: bar
             title: Amount by region
-            span: 12
+            span: 6
             sql: |
               SELECT o.region, SUM(o.amount) AS total, MAX(t.target) AS target
               FROM report_observations o
@@ -49,3 +53,127 @@ report:
             fields:
               x: region
               y: total
+          - name: amount_by_observation
+            type: line
+            title: Amount by observation
+            span: 6
+            sql: |
+              SELECT CAST(id AS VARCHAR) AS observation, amount
+              FROM report_observations
+              ORDER BY id
+            fields:
+              x: observation
+              y: amount
+      - name: proportions
+        widgets:
+          - name: amount_share
+            type: pie
+            title: Amount share by region
+            span: 6
+            sql: |
+              SELECT region, SUM(amount) AS total
+              FROM report_observations
+              GROUP BY region
+              ORDER BY region
+            fields:
+              category: region
+              value: total
+          - name: target_share
+            type: donut
+            title: Target share by region
+            span: 6
+            sql: SELECT region, target FROM region_targets ORDER BY region
+            fields:
+              category: region
+              value: target
+      - name: details
+        widgets:
+          - name: observation_details
+            type: table
+            title: Observation details
+            span: 6
+            sql: SELECT id, region, amount FROM report_observations ORDER BY id
+          - name: observation_scatter
+            type: scatter
+            title: Amount by observation and region
+            span: 6
+            sql: SELECT id, amount, region FROM report_observations ORDER BY id
+            fields:
+              x: id
+              y: amount
+              category: region
+      - name: comparison
+        widgets:
+          - name: amount_vs_target
+            type: combo
+            title: Amount vs target by region
+            span: 12
+            sql: |
+              SELECT o.region, SUM(o.amount) AS total, MAX(t.target) AS target
+              FROM report_observations o
+              JOIN region_targets t ON o.region = t.region
+              GROUP BY o.region
+              ORDER BY o.region
+            series:
+              - name: amount
+                type: bar
+                fields: {x: region, y: total}
+              - name: target
+                type: line
+                fields: {x: region, y: target}
+      - name: stacked_breakdown
+        widgets:
+          - name: amount_by_region_and_range
+            type: combo
+            title: Amount by region and observation range
+            span: 12
+            sql: |
+              SELECT region,
+                     SUM(CASE WHEN amount < 20 THEN amount ELSE 0 END) AS under_20,
+                     SUM(CASE WHEN amount >= 20 THEN amount ELSE 0 END) AS at_least_20
+              FROM report_observations
+              GROUP BY region
+              ORDER BY region
+            series:
+              - name: under_20
+                type: bar
+                stack: amount
+                fields: {x: region, y: under_20}
+              - name: at_least_20
+                type: bar
+                stack: amount
+                fields: {x: region, y: at_least_20}
+      - name: ohlc
+        widgets:
+          - name: observation_ohlc
+            type: candlestick
+            title: Sample price history
+            span: 12
+            sql: |
+              SELECT CAST(day AS DATE) AS period, open, high, low, close
+              FROM price_history
+              ORDER BY period
+            fields:
+              x: period
+              open: open
+              high: high
+              low: low
+              close: close
+      - name: ohlcv
+        widgets:
+          - name: price_and_volume
+            type: combo
+            title: Sample price and volume
+            span: 12
+            sql: |
+              SELECT CAST(day AS DATE) AS period, open, high, low, close, volume
+              FROM price_history
+              ORDER BY period
+            series:
+              - name: price
+                type: candlestick
+                fields: {x: period, open: open, high: high, low: low, close: close}
+              - name: volume
+                type: bar
+                axis: right
+                fields: {x: period, y: volume}

@@ -38,7 +38,8 @@ def main():
     settings = _document("runtime.yml")["formula"]
     workflow = _document("workflows/reports.yml")
     connections = [_document("connections/local-table.yml"), _document("connections/local-reports.yml")]
-    schemas = [_document("schemas/observations.yml"), _document("schemas/targets.yml")]
+    schemas = [_document("schemas/observations.yml"), _document("schemas/targets.yml"),
+               _document("schemas/ohlcv.yml")]
     template = _document("reports/observation-summary.yml")
     client = boto3.client(
         "s3", endpoint_url=settings["endpoint_url"],

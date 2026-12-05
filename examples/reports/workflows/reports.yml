@@ -25,6 +25,16 @@ workflow:
                 catalog: local_catalog
                 namespace: analytics
                 table: region_targets
+        - name: generate_ohlcv
+          type: scheduled
+          outputs:
+            methods:
+              - method: s3_tables
+                connection: reports_lake
+                schema: report_ohlcv
+                catalog: local_catalog
+                namespace: analytics
+                table: ohlcv
     - name: silver
       nodes:
         - name: render_report
@@ -52,6 +62,18 @@ workflow:
                     SELECT region, target
                     FROM local_catalog.analytics.region_targets
                     ORDER BY region
+                  batch_size: 1000
+            - ref: reports_example.bronze.generate_ohlcv
+              alias: ohlcv
+              methods:
+                - method: sql
+                  catalogs:
+                    - connection: reports_lake
+                      catalog: local_catalog
+                  query: |
+                    SELECT day, open, high, low, close, volume
+                    FROM local_catalog.analytics.ohlcv
+                    ORDER BY day
                   batch_size: 1000
           outputs:
             methods:

@@ -1,6 +1,7 @@
 """Render report templates and store their results in S3 or Redis."""
 
 import json
+import math
 import re
 import uuid
 from collections.abc import Mapping
@@ -15,6 +16,7 @@ from oxidizer.utils.crucible import _json_safe
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 _DATA_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 _NUMERIC_TYPES = re.compile(r"^(TINYINT|SMALLINT|INTEGER|BIGINT|HUGEINT|UTINYINT|USMALLINT|UINTEGER|UBIGINT|UHUGEINT|FLOAT|DOUBLE|DECIMAL)(\(|$)")
+_TEMPORAL_TYPES = re.compile(r"^(DATE|TIME(_NS| WITH TIME ZONE)?|TIMESTAMP.*)$")
 
 
 class RedisQuench:
@@ -161,15 +163,20 @@ class Quench:
             row_names.add(name)
             total = 0
             for widget in row["widgets"]:
-                if not isinstance(widget, Mapping) or set(widget) - {"name", "type", "title", "span", "sql", "fields", "format"}:
+                if not isinstance(widget, Mapping) or set(widget) - {"name", "type", "title", "span", "sql", "fields", "format", "series", "icon"}:
                     raise ValueError("Invalid report widget")
                 name = Quench._identifier(widget.get("name"), "Widget name")
                 if name in widget_names:
                     raise ValueError(f"Duplicate report widget: {name}")
                 widget_names.add(name)
                 kind = widget.get("type")
-                if kind not in {"metric", "bar"}:
+                if kind not in {"metric", "bar", "line", "table", "pie", "donut", "scatter", "combo", "candlestick"}:
                     raise ValueError(f"Unsupported widget type: {kind}")
+                if "icon" in widget:
+                    if kind != "metric":
+                        raise ValueError("Only metric widgets support icon")
+                    if not isinstance(widget["icon"], str) or not widget["icon"].strip():
+                        raise ValueError("Metric icon must be a non-empty string")
                 if not isinstance(widget.get("title"), str) or not widget["title"].strip():
                     raise ValueError("Widget title must be a non-empty string")
                 span = widget.get("span")
@@ -178,10 +185,58 @@ class Quench:
                 total += span
                 if not isinstance(widget.get("sql"), str) or not widget["sql"].strip():
                     raise ValueError("Widget SQL must be a non-empty string")
-                fields = widget.get("fields")
-                expected = {"value"} if kind == "metric" else {"x", "y"}
-                if not isinstance(fields, Mapping) or set(fields) != expected or any(not isinstance(v, str) or not v for v in fields.values()):
-                    raise ValueError(f"Invalid fields for {kind} widget")
+                if kind != "combo" and "series" in widget:
+                    raise ValueError("Only combo widgets support series")
+                if kind == "combo":
+                    if "fields" in widget:
+                        raise ValueError("Combo widgets use fields on each series")
+                    series = widget.get("series")
+                    if not isinstance(series, list) or not series:
+                        raise ValueError("Combo widgets require a non-empty series list")
+                    series_names, x_fields, stack_axes = set(), set(), {}
+                    for item in series:
+                        if not isinstance(item, Mapping) or set(item) - {"name", "type", "fields", "stack", "axis"}:
+                            raise ValueError("Invalid combo series")
+                        series_name = Quench._identifier(item.get("name"), "Series name")
+                        if series_name in series_names:
+                            raise ValueError(f"Duplicate combo series: {series_name}")
+                        series_names.add(series_name)
+                        if item.get("type") not in {"bar", "line", "candlestick"}:
+                            raise ValueError("Combo series type must be bar, line, or candlestick")
+                        axis = item.get("axis", "left")
+                        if not isinstance(axis, str) or axis not in {"left", "right"}:
+                            raise ValueError("Combo series axis must be left or right")
+                        if "stack" in item:
+                            if item["type"] != "bar":
+                                raise ValueError("Only bar series can be stacked")
+                            stack = Quench._identifier(item["stack"], "Stack name")
+                            if stack_axes.setdefault(stack, axis) != axis:
+                                raise ValueError("Stacked series must use the same axis")
+                        fields = item.get("fields")
+                        expected_fields = {"x", "open", "high", "low", "close"} if item["type"] == "candlestick" else {"x", "y"}
+                        if (not isinstance(fields, Mapping) or set(fields) != expected_fields
+                                or any(not isinstance(value, str) or not value for value in fields.values())):
+                            raise ValueError("Invalid fields for combo series")
+                        x_fields.add(fields["x"])
+                    if len(x_fields) != 1:
+                        raise ValueError("Combo series must use the same x column")
+                elif kind == "table":
+                    if "fields" in widget or "format" in widget:
+                        raise ValueError("Table widgets do not support fields or format")
+                else:
+                    fields = widget.get("fields")
+                    if kind == "metric":
+                        expected = {"value"}
+                    elif kind in {"pie", "donut"}:
+                        expected = {"category", "value"}
+                    elif kind == "candlestick":
+                        expected = {"x", "open", "high", "low", "close"}
+                    else:
+                        expected = {"x", "y"}
+                    allowed = expected | {"category"} if kind == "scatter" else expected
+                    if (not isinstance(fields, Mapping) or not expected <= set(fields) <= allowed
+                            or any(not isinstance(v, str) or not v for v in fields.values())):
+                        raise ValueError(f"Invalid fields for {kind} widget")
                 formatting = widget.get("format")
                 if formatting is not None:
                     if not isinstance(formatting, Mapping) or formatting.get("style") not in {"integer", "currency"}:
@@ -228,6 +283,16 @@ class Quench:
         return dependencies
 
     @staticmethod
+    def _validate_candlesticks(rows, indices):
+        o, h, l, c = indices
+        if any(isinstance(row[index], float) and not math.isfinite(row[index])
+               for row in rows for index in indices):
+            raise ValueError("Candlestick values must be finite")
+        if any(row[l] > min(row[o], row[c], row[h]) or row[h] < max(row[o], row[c], row[l])
+               for row in rows):
+            raise ValueError("Candlestick low and high must contain open and close")
+
+    @staticmethod
     def _render_widget(engine, widget, names, failed_datasets):
         dependencies = Quench._check_query(engine, widget["sql"], names)
         failures = [failed_datasets[name.casefold()] for name in dependencies if name.casefold() in failed_datasets]
@@ -237,26 +302,95 @@ class Quench:
         columns = [column[0] for column in cursor.description]
         if len({name.casefold() for name in columns}) != len(columns):
             raise ValueError("Widget result columns must be unique")
-        fields = widget["fields"]
-        if any(field not in columns for field in fields.values()):
-            raise ValueError("Widget result is missing a mapped column")
-        numeric = fields["value"] if widget["type"] == "metric" else fields["y"]
-        if not _NUMERIC_TYPES.match(str(cursor.description[columns.index(numeric)][1])):
-            raise ValueError("Widget value column must be numeric")
-        if widget["type"] == "bar":
-            x_type = str(cursor.description[columns.index(fields["x"])][1])
-            if not (x_type in {"VARCHAR", "DATE", "TIME", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE"} or x_type.startswith("TIMESTAMP")):
-                raise ValueError("Bar x column must be a category or date/time")
+        kind = widget["type"]
+        if kind == "combo":
+            x_name = widget["series"][0]["fields"]["x"]
+            if x_name not in columns:
+                raise ValueError("Widget result is missing a mapped column")
+            x = columns.index(x_name)
+            x_type = str(cursor.description[x][1])
+            if x_type != "VARCHAR" and not _TEMPORAL_TYPES.fullmatch(x_type):
+                raise ValueError("Combo x column must be a category or date/time")
+            series_columns = []
+            for series in widget["series"]:
+                is_candlestick = series["type"] == "candlestick"
+                if is_candlestick and not _TEMPORAL_TYPES.fullmatch(x_type):
+                    raise ValueError("Candlestick x column must be date/time")
+                roles = ("open", "high", "low", "close") if is_candlestick else ("y",)
+                numeric_names = [series["fields"][role] for role in roles]
+                if any(name not in columns for name in numeric_names):
+                    raise ValueError("Widget result is missing a mapped column")
+                indices = [columns.index(name) for name in numeric_names]
+                if any(not _NUMERIC_TYPES.match(str(cursor.description[index][1])) for index in indices):
+                    raise ValueError("Widget value column must be numeric")
+                series_columns.append((series["name"], is_candlestick, indices))
+            rows = cursor.fetchall()
+            warnings = []
+            for name, is_candlestick, indices in series_columns:
+                complete = [row for row in rows if row[x] is not None
+                            and all(row[index] is not None for index in indices)]
+                if any(isinstance(row[index], float) and not math.isfinite(row[index])
+                       for row in rows for index in indices):
+                    raise ValueError(f"Combo series {name} values must be finite")
+                if is_candlestick:
+                    Quench._validate_candlesticks(complete, indices)
+                missing = len(rows) - len(complete)
+                if missing:
+                    unit = "row" if missing == 1 else "rows"
+                    warnings.append(f"Series {name}: null mapped values in {missing} {unit}")
+            return {"status": "success", "columns": columns, "rows": _json_safe(rows), "warnings": warnings}
+        if kind != "table":
+            fields = widget["fields"]
+            if any(field not in columns for field in fields.values()):
+                raise ValueError("Widget result is missing a mapped column")
+            if kind == "candlestick":
+                numeric_fields = [fields[key] for key in ("open", "high", "low", "close")]
+            else:
+                numeric = fields["value"] if kind in {"metric", "pie", "donut"} else fields["y"]
+                numeric_fields = [numeric]
+            if any(not _NUMERIC_TYPES.match(str(cursor.description[columns.index(field)][1]))
+                   for field in numeric_fields):
+                raise ValueError("Widget value column must be numeric")
+            if kind in {"bar", "line"}:
+                x_type = str(cursor.description[columns.index(fields["x"])][1])
+                if not (x_type in {"VARCHAR", "DATE", "TIME", "TIMESTAMP", "TIMESTAMP WITH TIME ZONE"} or x_type.startswith("TIMESTAMP")):
+                    raise ValueError(f"{kind.capitalize()} x column must be a category or date/time")
+            if kind == "scatter":
+                x_type = str(cursor.description[columns.index(fields["x"])][1])
+                if not (_NUMERIC_TYPES.match(x_type) or _TEMPORAL_TYPES.fullmatch(x_type)):
+                    raise ValueError("Scatter x column must be numeric or date/time")
+            if kind == "candlestick":
+                x_type = str(cursor.description[columns.index(fields["x"])][1])
+                if not _TEMPORAL_TYPES.fullmatch(x_type):
+                    raise ValueError("Candlestick x column must be date/time")
+            if kind in {"pie", "donut"} or (kind == "scatter" and "category" in fields):
+                category_type = str(cursor.description[columns.index(fields["category"])][1])
+                if category_type != "VARCHAR":
+                    raise ValueError(f"{kind.capitalize()} category column must be text")
         rows = cursor.fetchall()
-        if widget["type"] == "metric" and len(rows) != 1:
+        if kind == "metric" and len(rows) != 1:
             raise ValueError("Metric query must return exactly one row")
         warnings = []
-        if widget["type"] == "bar":
-            x, y = columns.index(fields["x"]), columns.index(fields["y"])
-            filtered = [row for row in rows if row[x] is not None and row[y] is not None]
+        if kind in {"pie", "donut", "scatter"}:
+            numeric_columns = [columns.index(numeric)]
+            if kind == "scatter" and _NUMERIC_TYPES.match(x_type):
+                numeric_columns.append(columns.index(fields["x"]))
+            if any(isinstance(row[index], float) and not math.isfinite(row[index])
+                   for row in rows for index in numeric_columns):
+                raise ValueError(f"{kind.capitalize()} numeric values must be finite")
+            if kind in {"pie", "donut"} and any(
+                row[numeric_columns[0]] is not None and row[numeric_columns[0]] < 0 for row in rows
+            ):
+                raise ValueError(f"{kind.capitalize()} values must be non-negative")
+        if kind in {"bar", "line", "pie", "donut", "scatter", "candlestick"}:
+            mapped = [columns.index(field) for field in fields.values()]
+            filtered = [row for row in rows if all(row[index] is not None for index in mapped)]
             if len(filtered) != len(rows):
                 warnings.append(f"Omitted {len(rows) - len(filtered)} rows with null mapped values")
             rows = filtered
+        if kind == "candlestick":
+            indices = [columns.index(fields[key]) for key in ("open", "high", "low", "close")]
+            Quench._validate_candlesticks(rows, indices)
         return {"status": "success", "columns": columns, "rows": _json_safe(rows), "warnings": warnings}
 
     def __init__(self, connection: S3Connection | RedisConnection | Mapping[str, Any], residue: Residue | None = None):
@@ -321,12 +455,12 @@ class Quench:
                     widgets.append({**widget, "result": result})
                 rows.append({**row, "widgets": widgets})
         rendered["report"]["layout"] = {"rows": rows}
+        rendered["generated_at"] = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
         return json.loads(json.dumps(_json_safe(rendered), allow_nan=False))
 
     def generate(self, template, payload):
         report = self.render(template, payload)
-        timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-        filename = f"{report['instance']}-{timestamp}-{uuid.uuid4().hex}.json"
+        filename = f"{report['instance']}-{uuid.uuid4().hex}.json"
         self.quench.save(report["id"], filename, report)
         return filename
 

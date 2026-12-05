@@ -1,4 +1,5 @@
 import importlib
+from datetime import date
 from io import BytesIO
 from pathlib import Path
 
@@ -25,21 +26,23 @@ def test_reports_example_sql_and_report_flow(monkeypatch):
     dag = Formula(S3Connection(bucket="unused", client=object())).dag(workflow["name"], workflow["workflow"])
     source_id = "reports_example.bronze.generate_observations"
     targets_id = "reports_example.bronze.generate_targets"
+    ohlcv_id = "reports_example.bronze.generate_ohlcv"
     report_id = "reports_example.silver.render_report"
-    assert set(dag["nodes"]) == {source_id, targets_id, report_id}
-    assert set(dag["reverse_edges"][report_id]) == {source_id, targets_id}
+    assert set(dag["nodes"]) == {source_id, targets_id, ohlcv_id, report_id}
+    assert set(dag["reverse_edges"][report_id]) == {source_id, targets_id, ohlcv_id}
 
     table_document = document("connections/local-table.yml")
     output_document = document("connections/local-reports.yml")
     schemas = {
         item["name"]: item
-        for item in (document("schemas/observations.yml"), document("schemas/targets.yml"))
+        for item in (document("schemas/observations.yml"), document("schemas/targets.yml"),
+                     document("schemas/ohlcv.yml"))
     }
     template = document("reports/observation-summary.yml")
     inputs = dag["nodes"][report_id]["inputs"]
     output = dict(dag["nodes"][report_id]["outputs"]["methods"][0])
-    assert {item["alias"] for item in inputs} == {"observations", "targets"}
-    for source_id in (source_id, targets_id):
+    assert {item["alias"] for item in inputs} == {"observations", "targets", "ohlcv"}
+    for source_id in (source_id, targets_id, ohlcv_id):
         source = dag["nodes"][source_id]["outputs"]["methods"][0]
         assert source["connection"] == table_document["name"]
         assert source["schema"] in schemas
@@ -48,7 +51,8 @@ def test_reports_example_sql_and_report_flow(monkeypatch):
     Quench.validate_template(template)
     records = custom.reports_router({}, {"node_name": "generate_observations"})
     targets = custom.reports_router({}, {"node_name": "generate_targets"})
-    for name, items in (("report_observations", records), ("report_targets", targets)):
+    ohlcv = custom.reports_router({}, {"node_name": "generate_ohlcv"})
+    for name, items in (("report_observations", records), ("report_targets", targets), ("report_ohlcv", ohlcv)):
         context = Crucible._schema_context(schemas[name])
         _, normalized, options = Crucible._prepare_upsert(context, items)
         assert len(normalized) == len(items) and options["update_columns"] == []
@@ -63,6 +67,11 @@ def test_reports_example_sql_and_report_flow(monkeypatch):
         engine.execute(f"CREATE TABLE {catalog}.analytics.region_targets (region VARCHAR, target DOUBLE)")
         engine.executemany(f"INSERT INTO {catalog}.analytics.region_targets VALUES (?, ?)",
                            [(row["region"], row["target"]) for row in targets])
+        engine.execute(f"CREATE TABLE {catalog}.analytics.ohlcv "
+                       "(day DATE, open DOUBLE, high DOUBLE, low DOUBLE, close DOUBLE, volume BIGINT)")
+        engine.executemany(f"INSERT INTO {catalog}.analytics.ohlcv VALUES (?, ?, ?, ?, ?, ?)",
+                           [(row["day"], row["open"], row["high"], row["low"], row["close"], row["volume"])
+                            for row in ohlcv])
 
     monkeypatch.setattr(Crucible, "attach", attach)
     handler = DataHandler()
@@ -73,9 +82,10 @@ def test_reports_example_sql_and_report_flow(monkeypatch):
         result = handler.incoming_data(method, handler._task_connection(method, connections))
         assert result.is_final
         batches[item["alias"]] = result.data
-    assert batches == {"observations": records, "targets": targets}
+    read_ohlcv = [{**row, "day": date.fromisoformat(row["day"])} for row in ohlcv]
+    assert batches == {"observations": records, "targets": targets, "ohlcv": read_ohlcv}
     payload = custom.reports_router(batches, {"node_name": "render_report", "run_id": "run-123"})
-    assert payload["data"] == {"report_observations": records, "region_targets": targets}
+    assert payload["data"] == {"report_observations": records, "region_targets": targets, "price_history": read_ohlcv}
 
     class MemoryS3:
         def __init__(self):
@@ -123,11 +133,50 @@ def test_reports_example_sql_and_report_flow(monkeypatch):
     assert filename.startswith("run-123-")
     assert ("reports-output", f"rendered/observation-summary/{filename}") in client.objects
     report = Quench(connection).get_report("observation-summary", filename)
-    rows = report["report"]["layout"]["rows"]
-    assert rows[0]["widgets"][0]["result"]["rows"] == [[3]]
-    assert rows[0]["widgets"][1]["result"]["rows"] == [[60.0]]
-    assert rows[0]["widgets"][2]["result"]["rows"] == [[60.0]]
-    assert rows[1]["widgets"][0]["result"]["rows"] == [["East", 30.0, 25.0], ["West", 30.0, 35.0]]
+    widgets = {widget["name"]: widget for row in report["report"]["layout"]["rows"] for widget in row["widgets"]}
+    assert {widget["type"] for widget in widgets.values()} == {
+        "metric", "bar", "line", "table", "pie", "donut", "scatter", "combo", "candlestick",
+    }
+    assert all(widget["result"]["status"] == "success" for widget in widgets.values())
+    assert {name: widgets[name]["icon"] for name in ("observation_count", "total_amount", "target_amount")} == {
+        "observation_count": "number", "total_amount": "sum", "target_amount": "target",
+    }
+    assert widgets["observation_count"]["result"]["rows"] == [[3]]
+    assert widgets["total_amount"]["result"]["rows"] == [[60.0]]
+    assert widgets["target_amount"]["result"]["rows"] == [[60.0]]
+    assert widgets["amount_by_region"]["result"]["rows"] == [["East", 30.0, 25.0], ["West", 30.0, 35.0]]
+    assert widgets["amount_by_observation"]["result"]["rows"] == [["1", 10.0], ["2", 20.0], ["3", 30.0]]
+    assert widgets["amount_share"]["result"]["rows"] == [["East", 30.0], ["West", 30.0]]
+    assert widgets["target_share"]["result"]["rows"] == [["East", 25.0], ["West", 35.0]]
+    assert widgets["observation_details"]["result"]["rows"] == [[1, "East", 10.0], [2, "East", 20.0], [3, "West", 30.0]]
+    assert widgets["observation_scatter"]["result"]["rows"] == [[1, 10.0, "East"], [2, 20.0, "East"], [3, 30.0, "West"]]
+    assert widgets["amount_vs_target"]["result"]["rows"] == [["East", 30.0, 25.0], ["West", 30.0, 35.0]]
+    stacked = widgets["amount_by_region_and_range"]
+    assert stacked["series"] == [
+        {"name": "under_20", "type": "bar", "stack": "amount", "fields": {"x": "region", "y": "under_20"}},
+        {"name": "at_least_20", "type": "bar", "stack": "amount", "fields": {"x": "region", "y": "at_least_20"}},
+    ]
+    assert stacked["result"]["columns"] == ["region", "under_20", "at_least_20"]
+    assert stacked["result"]["rows"] == [["East", 10.0, 20.0], ["West", 0.0, 30.0]]
+    candlestick = widgets["observation_ohlc"]
+    assert candlestick["result"]["columns"] == ["period", "open", "high", "low", "close"]
+    assert candlestick["result"]["rows"] == [
+        ["2026-01-02", 100.0, 105.0, 99.0, 104.0],
+        ["2026-01-05", 104.0, 106.0, 101.0, 102.0],
+        ["2026-01-06", 102.0, 108.0, 101.0, 107.0],
+    ]
+    ohlcv_widget = widgets["price_and_volume"]
+    assert ohlcv_widget["series"] == [
+        {"name": "price", "type": "candlestick",
+         "fields": {"x": "period", "open": "open", "high": "high", "low": "low", "close": "close"}},
+        {"name": "volume", "type": "bar", "axis": "right", "fields": {"x": "period", "y": "volume"}},
+    ]
+    assert ohlcv_widget["result"]["columns"] == ["period", "open", "high", "low", "close", "volume"]
+    assert ohlcv_widget["result"]["rows"] == [
+        ["2026-01-02", 100.0, 105.0, 99.0, 104.0, 120000],
+        ["2026-01-05", 104.0, 106.0, 101.0, 102.0, 150000],
+        ["2026-01-06", 102.0, 108.0, 101.0, 107.0, 175000],
+    ]
 
 
 def test_reports_seed_uploads_all_example_documents(monkeypatch):
@@ -158,5 +207,6 @@ def test_reports_seed_uploads_all_example_documents(monkeypatch):
         "reports-example/connections/reports_bucket.yml",
         "reports-example/schemas/report_observations.yml",
         "reports-example/schemas/report_targets.yml",
+        "reports-example/schemas/report_ohlcv.yml",
         "reports-example/reports/observation_summary.yml",
     }
