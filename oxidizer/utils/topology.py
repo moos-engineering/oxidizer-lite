@@ -17,6 +17,7 @@ from oxidizer.core.residue import log_stream_name
 from oxidizer.core.lattice import IcebergRestConnection, S3Connection, S3TablesConnection
 from oxidizer.utils.crucible import Crucible
 from oxidizer.utils.chisel import Chisel
+from oxidizer.utils.quench import Quench
 
 try:
 	from fastapi import FastAPI
@@ -26,16 +27,28 @@ except ImportError:  # pragma: no cover - exercised only without the optional ex
 	FastMCP = None
 
 
+class AmbiguousReportError(ValueError):
+	"""A report filename exists in more than one configured connection."""
+
+
 class Topology:
 	MAX_CONFIG_SIZE = 1_000_000
 	MAX_LOG_SCAN = 10_000
 	MCP_MOUNT = "/mcp"
 
-	def __init__(self, formula: Formula, catalyst: Catalyst, *, auth: "AuthProvider | None" = None):
+	def __init__(self, formula: Formula, catalyst: Catalyst, *, auth: "AuthProvider | None" = None,
+	             report_connections: list[str] | None = None):
 		if FastMCP is None or FastAPI is None:
 			raise ImportError("Install oxidizer-lite[mcp] to use Topology/FastAPI/FastMCP support.")
+		if report_connections is not None and (
+			not isinstance(report_connections, list)
+			or any(not isinstance(name, str) or not name.strip() for name in report_connections)
+			or len(set(report_connections)) != len(report_connections)
+		):
+			raise ValueError("Report connections must be a list of unique non-empty names")
 		self.formula = formula
 		self.catalyst = catalyst
+		self.report_connections = list(report_connections or [])
 		self.documentation = Chisel()
 		self.documentation.get_search_status()
 		self.auth = auth
@@ -54,6 +67,63 @@ class Topology:
 	def list_registered_schemas(self) -> list[str]:
 		"""List names of stored schema documents used by table outputs."""
 		return sorted(self.formula.list_formula_schemas())
+
+	def list_report_templates(self) -> list[str]:
+		return sorted(self.formula.list_formula_reports())
+
+	def _report_store(self, connection_name: str) -> Quench:
+		if not isinstance(connection_name, str) or not connection_name:
+			raise ValueError("connection_name must be a non-empty string")
+		if connection_name not in self.formula.list_formula_connections():
+			raise LookupError("Connection not found")
+		document = self.formula.load_formula_connection(connection_name)
+		if not isinstance(document, Mapping):
+			raise ValueError("Report output requires an S3 or Redis connection")
+		return Quench(document)
+
+	def list_reports(self, connection_name: str, report_id: str) -> list[str]:
+		return self._report_store(connection_name).list_reports(report_id)
+
+	def _configured_report_stores(self):
+		for name in self.report_connections:
+			try:
+				store = self._report_store(name)
+			except (LookupError, ValueError) as exc:
+				raise RuntimeError(f"Invalid report connection: {name}") from exc
+			yield name, store
+
+	def list_report_ids(self) -> list[str]:
+		"""List distinct report IDs across the configured output connections."""
+		return sorted({report_id for _, store in self._configured_report_stores()
+		               for report_id in store.list_report_ids()})
+
+	def list_report_instances(self, report_id: str) -> list[dict[str, str]]:
+		"""List all instances of a report across configured output connections."""
+		Quench._identifier(report_id, "Report id")
+		instances = []
+		for name, store in self._configured_report_stores():
+			try:
+				filenames = store.list_reports(report_id)
+			except (LookupError, ValueError) as exc:
+				raise RuntimeError(f"Unable to list reports from connection: {name}") from exc
+			instances.extend({"connection": name, "filename": filename} for filename in filenames)
+		return sorted(instances, key=lambda item: (item["filename"], item["connection"]))
+
+	def get_discovered_report(self, report_id: str, filename: str) -> dict:
+		"""Retrieve a report by filename if it is unique across configured connections."""
+		Quench._identifier(filename, "Report filename")
+		matches = [item for item in self.list_report_instances(report_id) if item["filename"] == filename]
+		if not matches:
+			raise LookupError("Report not found")
+		if len(matches) > 1:
+			raise AmbiguousReportError("Report filename exists in multiple connections")
+		return self.get_report(matches[0]["connection"], report_id, filename)
+
+	def get_report(self, connection_name: str, report_id: str, filename: str) -> dict:
+		store = self._report_store(connection_name)
+		if filename not in store.list_reports(report_id):
+			raise LookupError("Report not found")
+		return store.get_report(report_id, filename)
 
 	def list_sql(self) -> list[str]:
 		"""List stored SQL names without exposing query text."""
@@ -201,8 +271,8 @@ class Topology:
 		if type(config.get("templateVersion")) is not int or config["templateVersion"] != 1:
 			raise ValueError("config must use templateVersion 1")
 		config_type = config.get("type")
-		if config_type not in {"workflow", "connection", "schema"}:
-			raise ValueError("config.type must be 'workflow', 'connection', or 'schema'")
+		if config_type not in {"workflow", "connection", "schema", "report"}:
+			raise ValueError("config.type must be 'workflow', 'connection', 'schema', or 'report'")
 		name = config.get("name")
 		if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
 			raise ValueError("config.name must be a non-empty safe identifier")
@@ -210,8 +280,11 @@ class Topology:
 			self.formula.create_formula_config(name, config)
 		elif config_type == "connection":
 			self.formula.create_formula_connection(name, config)
-		else:
+		elif config_type == "schema":
 			self.formula.create_formula_schema(name, config)
+		else:
+			Quench.validate_template(config)
+			self.formula.create_formula_report(name, config)
 		return {"type": config_type, "name": name, "stored": True}
 
 	def list_formula_states(self) -> list[str]:
@@ -429,6 +502,56 @@ class Topology:
 			except Exception:
 				return JSONResponse({"error": "Unable to list registered schemas"}, status_code=503)
 
+		@router.get("/api/report-templates", name="api_list_report_templates")
+		async def api_list_report_templates(request: Request):
+			try:
+				return JSONResponse({"templates": self.list_report_templates()})
+			except Exception:
+				return JSONResponse({"error": "Unable to list report templates"}, status_code=503)
+
+		@router.get("/api/reports", name="api_list_report_ids")
+		async def api_list_report_ids(request: Request):
+			try:
+				return JSONResponse({"reports": await run_in_threadpool(self.list_report_ids)})
+			except Exception:
+				return JSONResponse({"error": "Unable to list report IDs"}, status_code=503)
+
+		@router.get("/api/reports/{report_id}", name="api_list_reports")
+		async def api_list_reports(request: Request):
+			try:
+				connection = request.query_params.get("connection")
+				report_id = request.path_params["report_id"]
+				if connection is not None:
+					reports = await run_in_threadpool(self.list_reports, connection, report_id)
+				else:
+					reports = await run_in_threadpool(self.list_report_instances, report_id)
+				return JSONResponse({"reports": reports})
+			except ValueError as exc:
+				return JSONResponse({"error": str(exc)}, status_code=400)
+			except LookupError as exc:
+				return JSONResponse({"error": str(exc)}, status_code=404)
+			except Exception:
+				return JSONResponse({"error": "Unable to list reports"}, status_code=503)
+
+		@router.get("/api/reports/{report_id}/{filename}", name="api_get_report")
+		async def api_get_report(request: Request):
+			try:
+				connection = request.query_params.get("connection")
+				report_id, filename = request.path_params["report_id"], request.path_params["filename"]
+				if connection is not None:
+					report = await run_in_threadpool(self.get_report, connection, report_id, filename)
+				else:
+					report = await run_in_threadpool(self.get_discovered_report, report_id, filename)
+				return JSONResponse(report)
+			except AmbiguousReportError as exc:
+				return JSONResponse({"error": str(exc)}, status_code=409)
+			except ValueError as exc:
+				return JSONResponse({"error": str(exc)}, status_code=400)
+			except LookupError as exc:
+				return JSONResponse({"error": str(exc)}, status_code=404)
+			except Exception:
+				return JSONResponse({"error": "Unable to retrieve report"}, status_code=503)
+
 		@router.get("/api/sql", name="api_list_sql")
 		async def api_list_sql(request: Request):
 			try:
@@ -596,6 +719,36 @@ class Topology:
 			"""List Iceberg namespaces/SQL schemas and tables for a named S3 Tables connection."""
 			return self.list_schemas(connection_name)
 
+		@self.mcp.tool(name="list_report_templates")
+		def list_report_templates_tool() -> list[str]:
+			"""List stored report template names."""
+			return self.list_report_templates()
+
+		@self.mcp.tool(name="list_reports")
+		def list_reports_tool(connection_name: str, report_id: str) -> list[str]:
+			"""List rendered report filenames for an ID and output connection."""
+			return self.list_reports(connection_name, report_id)
+
+		@self.mcp.tool(name="list_report_ids")
+		def list_report_ids_tool() -> list[str]:
+			"""List report IDs across configured output connections."""
+			return self.list_report_ids()
+
+		@self.mcp.tool(name="list_report_instances")
+		def list_report_instances_tool(report_id: str) -> list[dict[str, str]]:
+			"""List report filenames and their source connections across configured stores."""
+			return self.list_report_instances(report_id)
+
+		@self.mcp.tool(name="get_discovered_report")
+		def get_discovered_report_tool(report_id: str, filename: str) -> dict:
+			"""Retrieve a uniquely named report across configured stores."""
+			return self.get_discovered_report(report_id, filename)
+
+		@self.mcp.tool(name="get_report")
+		def get_report_tool(connection_name: str, report_id: str, filename: str) -> dict:
+			"""Retrieve one rendered report by ID and filename."""
+			return self.get_report(connection_name, report_id, filename)
+
 		@self.mcp.tool(name="query")
 		def query_tool(connection_name: str, sql: str, max_rows: int = 100) -> dict:
 			"""Run a single SELECT/WITH query; qualify tables as local_catalog.namespace.table. Returns at most 1,000 rows."""
@@ -639,7 +792,7 @@ class Topology:
 
 		@self.mcp.tool(name="upload_config")
 		def upload_config_tool(content: str) -> dict[str, str | bool]:
-			"""Store one version 1 workflow, connection, or schema YAML document."""
+			"""Store one version 1 workflow, connection, schema, or report YAML document."""
 			return self.upload_config(content)
 
 		@self.mcp.tool(name="list_formula_logs")

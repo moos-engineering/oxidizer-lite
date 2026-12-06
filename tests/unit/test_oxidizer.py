@@ -366,6 +366,24 @@ def test_oxidizer_resolves_and_persists_table_output_schema_snapshot():
     assert persisted_output["schema_document"] == schema
 
 
+def test_oxidizer_pins_report_template_in_run():
+    formula = Formula(RedisConnection(client=FakeRedisClient()))
+    template = {"templateVersion": 1, "name": "summary", "type": "report",
+                "report": {"title": "Summary", "data": [], "layout": {"rows": []}}}
+    formula.create_formula_report("summary", template)
+    formula.create_formula_connection("reports", {"connection": {"type": "redis"}})
+    formula.create_formula_config("workflow", {"workflow": {"layers": [{
+        "name": "silver", "nodes": [{"name": "report", "type": "scheduled", "outputs": {
+            "methods": [{"method": "report", "connection": "reports", "template": "summary"}]}}],
+    }]}})
+    catalyst = FakeCatalyst(messages=[("1-0", {"message": {"formula_id": "workflow", "run_id": "run-1"}})])
+    prepared = Oxidizer(formula, catalyst).oxidize_invocations()
+    node_id = "workflow.silver.report"
+    output = prepared[0]["formula_dag"]["nodes"][node_id]["outputs"]["methods"][0]
+    saved = formula.load_formula_state("workflow", "run-1")["dag"]["nodes"][node_id]["outputs"]["methods"][0]
+    assert output["template_document"] == saved["template_document"] == template
+
+
 def test_oxidizer_rejects_table_output_without_named_schema():
     formula = Formula(RedisConnection(client=FakeRedisClient()))
     formula.create_formula_config("quotes", {"workflow": {"layers": [{

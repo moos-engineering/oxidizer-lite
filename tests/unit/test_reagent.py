@@ -122,6 +122,48 @@ def test_reagent_bulk_write_failure_does_not_checkpoint_or_ack():
     assert [message["type"] for _, message in catalyst.writes] == ["started", "failed"]
 
 
+def test_reagent_routes_report_before_acknowledging_task():
+    from oxidizer import RedisConnection
+
+    class ReportClient:
+        def __init__(self):
+            self.values = {}
+
+        def json(self):
+            return self
+
+        def set(self, key, path, value):
+            self.values[key] = value
+            catalyst.operations.append(("report", key))
+
+    client = ReportClient()
+    task = _task_payload()
+    task["connections"] = {"reports": RedisConnection(client=client)}
+    task["node"]["outputs"] = {"methods": [{
+        "method": "report", "connection": "reports", "template": "summary",
+        "template_document": {
+            "templateVersion": 1, "type": "report", "name": "summary",
+            "report": {"title": "Summary", "data": [], "layout": {"rows": []}},
+        },
+    }]}
+    catalyst = FakeCatalyst(messages=[("task-1", {"message": task})])
+    reagent = Reagent(catalyst, auto_react=False)
+
+    @reagent.react()
+    def process(data, context):
+        return {"id": "report", "name": "Report", "instance": "instance", "data": {}}
+
+    process()
+
+    assert len(client.values) == 1
+    assert next(iter(client.values)).startswith("oxidizer:rendered_reports:report:instance-")
+    assert catalyst.acks
+    assert [message["type"] for _, message in catalyst.writes] == ["started", "checkpoint"]
+    assert next(i for i, operation in enumerate(catalyst.operations) if operation[0] == "report") < next(
+        i for i, operation in enumerate(catalyst.operations) if operation[0] == "ack"
+    )
+
+
 def test_data_handler_uses_bulk_write_and_legacy_fallback():
     catalyst = FakeCatalyst()
     handler = DataHandler(catalyst)

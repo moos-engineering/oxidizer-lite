@@ -1,0 +1,13 @@
+templateVersion: 1
+name: report_targets
+type: schema
+schema:
+  version: 1
+  columns:
+    - {name: region, type: string, nullable: false}
+    - {name: target, type: double, nullable: false}
+  keys: [region]
+  write:
+    operation: upsert
+    update:
+      mode: insert_only

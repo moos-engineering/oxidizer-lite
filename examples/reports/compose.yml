@@ -1,0 +1,66 @@
+name: oxidizer-reports
+
+x-oxidizer: &oxidizer
+  image: oxidizer-reports-runtime:local
+  build:
+    context: ../..
+    dockerfile: docker/oxidizer-lite.dockerfile
+    target: runtime
+  environment:
+    PYTHONPYCACHEPREFIX: /tmp/reports-python-cache
+  volumes:
+    - .:/example:ro
+
+services:
+  rustfs:
+    image: rustfs/rustfs:latest
+    command: ["/data"]
+    ports:
+      - "127.0.0.1:9030:9000"
+    environment:
+      RUSTFS_ACCESS_KEY: rustfsadmin
+      RUSTFS_SECRET_KEY: rustfsadmin
+      RUSTFS_VOLUMES: /data
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "no", "--save", ""]
+    ports:
+      - "127.0.0.1:6387:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+
+  seed:
+    <<: *oxidizer
+    command: ["python", "/example/seed.py"]
+    depends_on:
+      rustfs:
+        condition: service_started
+
+  api:
+    <<: *oxidizer
+    image: oxidizer-reports-api:local
+    build:
+      context: ../..
+      dockerfile: docker/oxidizer-lite.dockerfile
+      target: api
+    command: ["python", "-m", "app.api", "--config", "/example/runtime.yml", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:8037:8000"
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  controller:
+    <<: *oxidizer
+    command: ["python", "-m", "app.controller", "--config", "/example/runtime.yml"]
+    depends_on:
+      seed:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy

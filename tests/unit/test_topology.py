@@ -185,6 +185,8 @@ def test_topology_health_and_formula_tools_and_routes():
     assert {tool.name for tool in tools} == {
         "list_formulas", "get_formula", "list_formula_states", "get_formula_state", "get_node_state", "upload_config", "list_formula_logs",
         "upload_config", "list_connections", "list_schemas", "list_sql", "query", "list_formula_runs", "list_active_formula_runs", "get_transport_health", "get_backend_stats", "search_docs", "read_doc", "get_docs_search_status",
+        "list_report_templates", "list_reports", "get_report", "list_report_ids",
+        "list_report_instances", "get_discovered_report",
     }
     assert topology.list_formulas() == ["daily-users", "orders"]
     assert formula.list_calls == 4
@@ -287,6 +289,30 @@ def test_api_runtime_rejects_invalid_oauth(oauth_api_runtime, field, value):
     config, run = oauth_api_runtime
     config[field] = value
     with pytest.raises(ValueError, match=rf"topology\.oauth\.{field}"):
+        run()
+
+
+def test_api_runtime_configures_reports_alongside_oauth(oauth_api_runtime, monkeypatch):
+    from docker.utils import helpers
+
+    oauth, run = oauth_api_runtime
+    monkeypatch.setattr(helpers, "load_config", lambda _: {
+        "topology": {"oauth": oauth, "reports": {"connections": ["first", "second"]}}
+    })
+    topology = run()["topology"]
+    assert topology.auth is not None
+    assert topology.report_connections == ["first", "second"]
+
+
+@pytest.mark.parametrize("reports", [None, [], {"connections": "first"},
+                                     {"connections": ["first", ""]},
+                                     {"connections": ["first", "first"]}])
+def test_api_runtime_rejects_invalid_report_configuration(oauth_api_runtime, monkeypatch, reports):
+    from docker.utils import helpers
+
+    _, run = oauth_api_runtime
+    monkeypatch.setattr(helpers, "load_config", lambda _: {"topology": {"reports": reports}})
+    with pytest.raises(ValueError):
         run()
 
 

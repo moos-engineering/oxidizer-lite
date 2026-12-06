@@ -224,6 +224,22 @@ class S3Formula(_RunIndex):
         )
         return schema
 
+    def list_formula_reports(self) -> list[str]:
+        prefix = self.connection.object_key("reports/")
+        return sorted(key.removeprefix(prefix).removesuffix(".yml")
+                      for key in self._list_run_keys(prefix) if key.endswith(".yml"))
+
+    def create_formula_report(self, name: str, report: dict):
+        key = self.connection.object_key(f"reports/{_validate_sql_name(name)}.yml")
+        self.connection.client.put_object(Bucket=self.connection.bucket, Key=key,
+                                          Body=yaml.safe_dump(report).encode("utf-8"),
+                                          ContentType="application/x-yaml")
+
+    def load_formula_report(self, name: str) -> dict:
+        key = self.connection.object_key(f"reports/{_validate_sql_name(name)}.yml")
+        response = self.connection.client.get_object(Bucket=self.connection.bucket, Key=key)
+        return yaml.safe_load(response["Body"].read()) or {}
+
     def list_formula_sql(self) -> list[str]:
         """List SQL names under the S3 sql prefix."""
         prefix = self.connection.object_key("sql/")
@@ -727,6 +743,17 @@ class RedisFormula(_RunIndex):
         )
         return schema
 
+    def list_formula_reports(self) -> list[str]:
+        prefix = "oxidizer:reports:"
+        return sorted((key.decode("utf-8") if isinstance(key, bytes) else key).removeprefix(prefix)
+                      for key in self.connection.client.scan_iter(match=f"{prefix}*"))
+
+    def create_formula_report(self, name: str, report: dict):
+        self.connection.client.json().set(f"oxidizer:reports:{_validate_sql_name(name)}", "$", report)
+
+    def load_formula_report(self, name: str) -> dict:
+        return self.connection.client.json().get(f"oxidizer:reports:{_validate_sql_name(name)}") or {}
+
     def list_formula_sql(self) -> list[str]:
         """List SQL names in RedisJSON."""
         prefix = "oxidizer:sql:"
@@ -1155,6 +1182,18 @@ class Formula:
         RedisJSON returns an empty mapping for a missing key.
         """
         return self.formula.load_formula_schema(schema_name)
+
+    def list_formula_reports(self) -> list[str]:
+        """List report templates stored alongside Formula configurations."""
+        return self.formula.list_formula_reports()
+
+    def create_formula_report(self, name: str, report: dict):
+        """Store a named report template."""
+        return self.formula.create_formula_report(name, report)
+
+    def load_formula_report(self, name: str) -> dict:
+        """Load a named report template."""
+        return self.formula.load_formula_report(name)
 
     def list_formula_sql(self) -> list[str]:
         """List named SQL queries in the selected backend."""

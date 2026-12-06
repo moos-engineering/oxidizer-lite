@@ -15,10 +15,7 @@ if TYPE_CHECKING:
 	from fastmcp.server.auth import AuthProvider
 
 
-def build_topology_auth(config: Mapping[str, object]) -> "AuthProvider | None":
-	topology_config = config.get("topology", {})
-	if not isinstance(topology_config, Mapping):
-		raise ValueError("topology must be a mapping")
+def build_topology_auth(topology_config: Mapping[str, object]) -> "AuthProvider | None":
 	if "oauth" not in topology_config:
 		return None
 
@@ -76,7 +73,18 @@ parser.add_argument("--log-level", default="info", help="logging level")
 args = parser.parse_args()
 
 config = load_config(args.config)
-auth = build_topology_auth(config)
+topology_config = config.get("topology", {})
+if not isinstance(topology_config, Mapping):
+	raise ValueError("topology must be a mapping")
+auth = build_topology_auth(topology_config)
+reports_config = topology_config.get("reports", {})
+if not isinstance(reports_config, Mapping):
+	raise ValueError("topology.reports must be a mapping")
+report_connections = reports_config.get("connections", [])
+if not isinstance(report_connections, list) or any(
+	not isinstance(name, str) or not name.strip() for name in report_connections
+):
+	raise ValueError("topology.reports.connections must be a list of non-empty names")
 formula_config = config.get("formula", {})
 catalyst_config = config.get("catalyst", {})
 
@@ -87,7 +95,7 @@ formula_connection = create_formula_connection(formula_config, residue)
 formula = Formula(formula_connection, residue=residue)
 catalyst = Catalyst(catalyst_connection, residue=residue)
 
-topology = Topology(formula, catalyst, auth=auth)
+topology = Topology(formula, catalyst, auth=auth, report_connections=report_connections)
 
 topology.register_api_endpoints()
 topology.register_mcp_tools()

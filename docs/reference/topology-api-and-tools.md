@@ -64,6 +64,13 @@ The API entry point constructs the provider and passes it as `auth` to
 `Topology`; library callers may also supply a configured FastMCP auth provider
 without using runtime YAML.
 
+## Rendered Reports
+
+Configure `topology.reports.connections` with Formula connection names to
+discover reports across output stores; it can be used alongside OAuth in the
+same `topology` block. See [Reports](reports.md) for merged listing and
+retrieval endpoints, response formats, and collision handling.
+
 ## Health Route
 
 `GET /api/health` returns:
